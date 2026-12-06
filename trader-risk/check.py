@@ -1,62 +1,11 @@
 #!/usr/bin/env python3
-"""Pre-trade risk check for trader-risk. Standard library only, no network.
+"""Fail-closed pre-trade checks for NSE cash equities and FYERS v3 previews.
 
-Reads the proposed orders (trader/orders.json) and checks every one against
-your rules (trader/config.json), your account (trader/portfolio.json),
-prices (trader/prices.json) and what was placed today (trader/state/broker.json).
-Each order gets PASS or BLOCK with the reasons. Orders are checked in file
-order as if each PASS had filled, so buys that are fine one by one but break
-a limit together are caught.
-
-    python3 check.py                                 # the trader/ files, writes trader/state/risk.json
-    python3 check.py --now "2026-10-19 10:15"        # pin the clock (New York time)
-    python3 check.py --orders trader/orders.json --json
-    python3 check.py --no-write                      # check without recording the verdicts
-
-Entries and exits. An ENTRY opens or adds to a position (a buy, or a sell
-that would go short). An EXIT only reduces what you hold. Getting out must
-always be possible: an exit is checked for format, asset and short sales
-only; every other rule turns into a warning for it.
-
-What blocks an order (every order):
-
-  format        missing symbol or side, both or neither of qty / notional,
-                notional on anything but a market day order (Alpaca's rule),
-                a limit order without a limit price, unknown type; a bracket
-                that is not whole shares, not day / gtc, or misses a leg
-  asset         options (OCC symbols) unless "allow_options": true; crypto
-                and anything that is not a stock or ETF
-  short         selling more than you hold, unless "allow_short": true
-
-What blocks an entry (on top):
-
-  blocked       a ticker on your "blocked" list
-  size          under min_order_usd, over max_order_usd
-  position      the stock would be over max_position_pct of the account
-  cash          the buy would dip into your cash buffer, or need margin
-  duplicate     the same symbol and side twice in this batch, or already
-                placed today (trader/state/broker.json)
-  daily limit   max_orders_per_day orders placed today
-  stop          no stop while "require_stop": true (a bracket stop_loss_stop_price
-                or the order's plan stop); a stop on the wrong side of the entry
-  loss          qty x (entry - stop) over max_loss_per_trade_usd. The entry is
-                the limit price for a limit order, else the HIGHER of the plan's
-                entry and a fresh price (under 15 minutes old), so a stale plan
-                cannot understate the risk
-  reward:risk   (target - entry) / (entry - stop) under min_reward_risk
-  daily loss    the max losses at the stops of today's entries plus this one
-                over max_daily_loss_usd (win or lose, each counts in full)
-  trades        max_trades_per_day entries already placed today
-  window        before no_entries_before or after no_entries_after (New York
-                time), or the market is closed (weekend, NYSE holiday, outside
-                9:30 to the close; on a 1:00 p.m. early close the window ends
-                3 hours earlier too)
-  pdt           only with "pdt_guard": true: 3 day trades already in the last
-                5 business days (a 4th would trip the old pattern-day-trader rule)
-
-Exit code 0 when every order passes, 1 when any order is blocked.
-The verdicts go to trader/state/risk.json with a fingerprint of each order,
-so trader-broker only shows an order as ready if THIS exact order passed today.
+This script validates the documented FYERS order shape, a fresh symbol-master
+record, tick/lot sizes, budget, stop risk, account cash, duplicates, NSE
+calendar, IST entry window, and daily loss/trade limits. It never submits
+orders. A PASS means only that these local checks passed; it is not a broker
+approval or a guarantee of execution.
 """
 
 import argparse
@@ -66,111 +15,51 @@ import json
 import os
 import re
 import sys
+from decimal import Decimal, InvalidOperation
+
+_SKILLS_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SKILLS_ROOT not in sys.path:
+    sys.path.insert(0, _SKILLS_ROOT)
+from trader_common import fyers_symbol_master, india_market
 
 DEFAULTS = {
-    "budget": None, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_usd": 4000,
-    "min_order_usd": 5, "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 3,
+    "budget": None, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_inr": 400000,
+    "min_order_inr": 100, "max_loss_per_trade_inr": 5000, "max_daily_loss_inr": 15000, "max_trades_per_day": 3,
     "max_orders_per_day": 10, "min_reward_risk": 1.0, "require_stop": True,
-    "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
-    "paper": True, "blocked": [], "allow_options": False, "allow_margin": False, "allow_short": False,
-    "pdt_guard": False,
+    "no_entries_before": "09:45", "no_entries_after": "15:15", "flat_by": "15:25",
+    "broker": "fyers", "execution_enabled": False, "blocked": [], "allow_margin": False, "allow_short": False,
 }
-ALPACA_FIELDS = ("symbol", "side", "qty", "notional", "type", "time_in_force", "limit_price",
-                 "stop_price", "trail_price", "trail_percent", "extended_hours", "client_order_id",
-                 "order_class", "take_profit_limit_price", "stop_loss_stop_price",
-                 "stop_loss_limit_price", "advanced_instructions")
-PRICE_FIELDS = ("qty", "notional", "limit_price", "stop_price", "take_profit_limit_price",
+FYERS_FIELDS = ("symbol", "qty", "type", "side", "productType", "limitPrice", "stopPrice", "validity",
+                "disclosedQty", "offlineOrder", "stopLoss", "takeProfit", "orderTag", "isSliceOrder")
+PRICE_FIELDS = ("qty", "limit_price", "stop_price", "take_profit_limit_price",
                 "stop_loss_stop_price", "stop_loss_limit_price")
 TYPES = {"market", "limit", "stop", "stop_limit", "trailing_stop"}
 TIFS = {"day", "gtc", "opg", "cls", "ioc", "fok"}
-OCC = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
-TICKER = re.compile(r"^[A-Z]{1,5}([.\-][A-Z]{1,2})?$")
 HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 CENT = 0.005
 FRESH_MINUTES = 15
 REF_WORDS = {"plan": "the plan's entry", "price": "the latest price", "limit": "the limit price",
              "stop price": "the stop price", "stale price": "an old price"}
 
-NYSE_HOLIDAYS = {
-    "2026-01-01": "New Year's Day",
-    "2026-01-19": "Martin Luther King, Jr. Day",
-    "2026-02-16": "Washington's Birthday",
-    "2026-04-03": "Good Friday",
-    "2026-05-25": "Memorial Day",
-    "2026-06-19": "Juneteenth National Independence Day",
-    "2026-07-03": "Independence Day (observed)",
-    "2026-09-07": "Labor Day",
-    "2026-11-26": "Thanksgiving Day",
-    "2026-12-25": "Christmas Day",
-    "2027-01-01": "New Year's Day",
-    "2027-01-18": "Martin Luther King, Jr. Day",
-    "2027-02-15": "Washington's Birthday",
-    "2027-03-26": "Good Friday",
-    "2027-05-31": "Memorial Day",
-    "2027-06-18": "Juneteenth National Independence Day (observed)",
-    "2027-07-05": "Independence Day (observed)",
-    "2027-09-06": "Labor Day",
-    "2027-11-25": "Thanksgiving Day",
-    "2027-12-24": "Christmas Day (observed)",
-}
-NYSE_EARLY_CLOSE = {  # 1:00 p.m. ET
-    "2026-11-27": "day after Thanksgiving",
-    "2026-12-24": "Christmas Eve",
-    "2027-11-26": "day after Thanksgiving",
-}
-CALENDAR_YEARS = (2026, 2027)
-OPEN = datetime.time(9, 30)
-CLOSE = datetime.time(16, 0)
-EARLY = datetime.time(13, 0)
+NSE_HOLIDAYS = india_market.NSE_HOLIDAYS
+SPECIAL_SESSIONS = india_market.SPECIAL_SESSIONS
+CALENDAR_YEARS = india_market.CALENDAR_YEARS
+OPEN = india_market.OPEN
+CLOSE = india_market.CLOSE
 
 
 class RiskError(Exception):
     pass
 
 
-# ---------------------------------------------------------------- time (New York, no tz files)
+# ---------------------------------------------------------------- time
 
-def _nth_sunday(year, month, n):
-    d = datetime.date(year, month, 1)
-    d += datetime.timedelta(days=(6 - d.weekday()) % 7)
-    return d + datetime.timedelta(weeks=n - 1)
-
-
-def eastern_offset(utc):
-    """Hours from UTC for New York: -4 in daylight time, -5 otherwise.
-    DST runs from 2:00 a.m. on the second Sunday of March to 2:00 a.m. on the
-    first Sunday of November (US rule since 2007)."""
-    y = utc.year
-    start = datetime.datetime.combine(_nth_sunday(y, 3, 2), datetime.time(7, 0))   # 2:00 EST
-    end = datetime.datetime.combine(_nth_sunday(y, 11, 1), datetime.time(6, 0))    # 2:00 EDT
-    naive = utc.replace(tzinfo=None)
-    return -4 if start <= naive < end else -5
-
-
-def to_eastern(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))
-
-
-def eastern_to_utc(local):
-    for off in (-4, -5):
-        utc = local - datetime.timedelta(hours=off)
-        if eastern_offset(utc) == off:
-            return utc
-    return local + datetime.timedelta(hours=5)
+to_ist = india_market.to_ist
 
 
 def parse_now(text):
-    """ISO time -> naive UTC. A time without an offset is taken as New York time."""
-    if not text:
-        return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
-    t = text.strip().replace("Z", "+00:00")
-    try:
-        dt = datetime.datetime.fromisoformat(t)
-    except ValueError:
-        raise RiskError("--now wants a time like \"2026-10-19 10:15\" (New York) or ...Z (UTC)")
-    if dt.tzinfo is None:
-        return eastern_to_utc(dt)
-    return (dt - dt.utcoffset()).replace(tzinfo=None)
+    """ISO time -> naive UTC. A time without an offset is IST."""
+    return india_market.parse_now(text, RiskError)
 
 
 def parse_utc(text):
@@ -186,13 +75,7 @@ def parse_utc(text):
 
 
 def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NYSE holiday list."""
-    if d.weekday() >= 5:
-        return False, "weekend"
-    name = NYSE_HOLIDAYS.get(d.isoformat())
-    if name:
-        return False, "NYSE holiday: " + name
-    return True, ""
+    return india_market.trading_day(d)
 
 
 def hhmm(value, key):
@@ -201,57 +84,46 @@ def hhmm(value, key):
         return None
     m = HHMM.match(str(value).strip())
     if not m:
-        raise RiskError("%s must be a New York time like \"09:45\", got %r" % (key, value))
+        raise RiskError("%s must be an IST time like \"09:45\", got %r" % (key, value))
     return datetime.time(int(m.group(1)), int(m.group(2)))
 
 
-def _shift(t, hours):
-    dt = datetime.datetime.combine(datetime.date(2000, 1, 1), t) - datetime.timedelta(hours=hours)
-    return dt.time()
-
-
-def window_check(now_et, c):
-    """Reasons an entry cannot be placed now (New York time). Empty when the window is off."""
+def window_check(now_ist, c):
+    """Reasons an entry cannot be placed now (IST). Empty when the window is off."""
     before = hhmm(c.get("no_entries_before"), "no_entries_before")
     after = hhmm(c.get("no_entries_after"), "no_entries_after")
     if before is None and after is None:
         return [], []
     warns = []
-    d, t = now_et.date(), now_et.time().replace(second=0, microsecond=0)
+    d, t = now_ist.date(), now_ist.time().replace(second=0, microsecond=0)
     if d.year not in CALENDAR_YEARS:
-        warns.append("the holiday list covers %s only: check nyse.com for %s"
+        warns.append("the NSE holiday list covers %s only: verify official NSE notices for %s"
                      % (" and ".join(map(str, CALENDAR_YEARS)), d.isoformat()))
     ok, why = trading_day(d)
-    stamp = now_et.strftime("%a %Y-%m-%d %H:%M")
+    stamp = now_ist.strftime("%a %Y-%m-%d %H:%M")
     if not ok:
-        return ["window: the market is closed today (%s, %s New York)" % (why, stamp)], warns
-    close = EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE
-    if t < OPEN or now_et.time() >= close:
-        return ["window: the market is closed (%s New York; the session is %s to %s)"
-                % (stamp, OPEN.strftime("%H:%M"), close.strftime("%H:%M"))], warns
-    if close == EARLY and after is not None:
-        after = _shift(after, 3)
-        warns.append("early close at 1:00 p.m. today (%s): no new entries after %s"
-                     % (NYSE_EARLY_CLOSE[d.isoformat()], after.strftime("%H:%M")))
+        return ["window: the market is closed today (%s, %s IST)" % (why, stamp)], warns
+    hours = india_market.session(d)
+    if not hours:
+        return ["window: NSE session hours are not verified for %s" % d.isoformat()], warns
+    opened, close = hours
+    if t < opened or t >= close:
+        return ["window: the market is closed (%s IST; the session is %s to %s)"
+                % (stamp, opened.strftime("%H:%M"), close.strftime("%H:%M"))], warns
+    special = india_market.SPECIAL_SESSIONS.get(d.isoformat())
+    if special and after is not None:
+        standard = datetime.datetime.combine(d, CLOSE) - datetime.datetime.combine(d, OPEN)
+        actual = datetime.datetime.combine(d, close) - datetime.datetime.combine(d, opened)
+        after = (datetime.datetime.combine(d, after) - (standard - actual)).time()
+        warns.append("special NSE session (%s): no new entries after %s"
+                     % (special[2], after.strftime("%H:%M")))
     if before is not None and t < before:
-        return ["window: no new entries before %s New York (it is %s)" % (before.strftime("%H:%M"),
+        return ["window: no new entries before %s IST (it is %s)" % (before.strftime("%H:%M"),
                                                                           t.strftime("%H:%M"))], warns
     if after is not None and t > after:
-        return ["window: no new entries after %s New York (it is %s)" % (after.strftime("%H:%M"),
+        return ["window: no new entries after %s IST (it is %s)" % (after.strftime("%H:%M"),
                                                                          t.strftime("%H:%M"))], warns
     return [], warns
-
-
-def business_days(today, n=5):
-    """The last n NYSE trading days up to and including today, newest first."""
-    out, d = [], today
-    for _ in range(40):
-        if trading_day(d)[0]:
-            out.append(d.isoformat())
-            if len(out) == n:
-                break
-        d -= datetime.timedelta(days=1)
-    return out
 
 
 # ---------------------------------------------------------------- files and helpers
@@ -269,8 +141,8 @@ def read_json(path, what, required=True):
 
 
 def fingerprint(order):
-    """Same function in trader-broker/ticket.py: the exact order that was checked."""
-    core = {k: order[k] for k in ALPACA_FIELDS if k in order and order[k] is not None}
+    """Same function in trader-broker/ticket.py: the exact FYERS payload checked."""
+    core = {k: order[k] for k in FYERS_FIELDS if k in order and order[k] is not None}
     blob = json.dumps(core, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
@@ -283,7 +155,120 @@ def _f(x):
 
 
 def money(x):
-    return "$" + "{:,.2f}".format(float(x)).replace(".00", "")
+    return "₹" + "{:,.2f}".format(float(x)).replace(".00", "")
+
+
+def _tick_aligned(value, tick):
+    try:
+        number = Decimal(str(value))
+        return number.is_finite() and number % tick == 0
+    except (InvalidOperation, TypeError, ValueError, ZeroDivisionError):
+        return False
+
+
+def normalize_fyers_order(source, instrument_specs=None):
+    """Translate a documented FYERS cash order into risk-check fields."""
+    errors = []
+    if not isinstance(source, dict):
+        return {}, ["format: each order must be a JSON object"]
+    if "productType" not in source:
+        return dict(source), ["broker: order is not in FYERS v3 format"]
+    try:
+        symbol = india_market.nse_symbol(source.get("symbol"))
+        if source.get("symbol") != india_market.fyers_symbol(symbol):
+            errors.append("format: FYERS symbol must use NSE:SYMBOL-EQ")
+    except ValueError as exc:
+        symbol = ""
+        errors.append("asset: %s" % exc)
+    if source.get("productType") != "INTRADAY":
+        errors.append("format: only FYERS INTRADAY cash-equity orders are supported")
+    if source.get("validity") != "DAY":
+        errors.append("format: only FYERS DAY validity is supported")
+    if source.get("offlineOrder") is not False or source.get("isSliceOrder") is not False:
+        errors.append("format: offline and slice orders are not supported")
+    side_value = source.get("side")
+    side = {1: "buy", -1: "sell"}.get(side_value) if not isinstance(side_value, bool) else None
+    if side is None:
+        errors.append("format: FYERS side must be 1 (buy) or -1 (sell)")
+    raw_type = source.get("type")
+    typ = {1: "limit", 2: "market"}.get(raw_type) if not isinstance(raw_type, bool) else None
+    if typ is None:
+        errors.append("format: only FYERS limit (type 1) and market (type 2) orders are supported")
+        typ = "market"
+    try:
+        qty = int(source.get("qty"))
+        if isinstance(source.get("qty"), bool) or float(source.get("qty")) != qty or qty <= 0:
+            raise ValueError()
+    except (TypeError, ValueError, OverflowError):
+        qty = None
+        errors.append("format: FYERS qty must be a positive whole number")
+    limit_price = _f(source.get("limitPrice"))
+    stop_price = _f(source.get("stopPrice"))
+    stop_loss = _f(source.get("stopLoss"))
+    take_profit = _f(source.get("takeProfit"))
+    if typ == "limit" and (limit_price is None or limit_price <= 0):
+        errors.append("format: FYERS limit orders require a positive limitPrice")
+    if typ == "market" and limit_price not in (0, None):
+        errors.append("format: FYERS market orders require limitPrice 0")
+    if stop_price not in (0, None):
+        errors.append("format: FYERS stopPrice orders are not supported in this preview")
+    if stop_loss is None or take_profit is None or stop_loss < 0 or take_profit < 0:
+        errors.append("format: FYERS stopLoss and takeProfit must be non-negative numbers")
+        stop_loss = take_profit = 0.0
+    if (stop_loss > 0) != (take_profit > 0):
+        errors.append("format: FYERS bracket preview requires both stopLoss and takeProfit offsets")
+    instrument = (instrument_specs or {}).get(symbol)
+    tick = None
+    lot_size = None
+    if instrument is None:
+        errors.append("symbol master: no fresh FYERS NSE cash-equity record for %s" % (symbol or "this symbol"))
+    else:
+        try:
+            tick = Decimal(str(instrument["tick_size"]))
+            lot_size = int(instrument["lot_size"])
+            if tick <= 0 or lot_size <= 0:
+                raise ValueError()
+        except (KeyError, InvalidOperation, TypeError, ValueError):
+            tick = lot_size = None
+            errors.append("symbol master: invalid FYERS tick size or lot size for %s" % symbol)
+    if qty is not None and lot_size and qty % lot_size:
+        errors.append("format: FYERS quantity must be a multiple of the %d-share lot size" % lot_size)
+    plan_data = source.get("plan") if isinstance(source.get("plan"), dict) else {}
+    entry = limit_price if typ == "limit" else _f(plan_data.get("entry"))
+    stop = target = None
+    if entry and side and stop_loss > 0 and take_profit > 0:
+        stop = entry - stop_loss if side == "buy" else entry + stop_loss
+        target = entry + take_profit if side == "buy" else entry - take_profit
+        if stop <= 0 or target <= 0:
+            errors.append("format: the FYERS stopLoss or takeProfit offset produces an invalid price")
+        for label, planned, computed in (
+                ("entry", _f(plan_data.get("entry")), entry),
+                ("stop", _f(plan_data.get("stop")), stop),
+                ("target", _f(plan_data.get("target")), target)):
+            if planned is not None and abs(planned - computed) > (float(tick) if tick else CENT):
+                errors.append("plan: FYERS %s plus offsets do not match the recorded plan" % label)
+        if tick:
+            for label, value in (("limitPrice", entry), ("stop", stop), ("target", target),
+                                 ("stopLoss", stop_loss), ("takeProfit", take_profit)):
+                if not _tick_aligned(value, tick):
+                    errors.append("tick size: %s %s is not a multiple of %s" % (label, value, tick))
+    elif (stop_loss > 0 or take_profit > 0) and entry is None:
+        errors.append("format: bracket offsets require a limitPrice or a planned entry")
+    normalized = {
+        "symbol": symbol,
+        "side": side or "",
+        "qty": qty,
+        "type": typ,
+        "time_in_force": "day" if source.get("validity") == "DAY" else "",
+        "limit_price": limit_price if typ == "limit" else None,
+        "stop_price": None,
+        "order_class": "bracket" if stop_loss > 0 and take_profit > 0 else "",
+        "stop_loss_stop_price": stop,
+        "take_profit_limit_price": target,
+        "plan": plan_data,
+        "why": source.get("why", ""),
+    }
+    return normalized, errors
 
 
 def _cent(x):
@@ -347,40 +332,27 @@ def placed_today(state, today):
     return out
 
 
-def day_trades(state, today):
-    """Day trades in the last 5 business days: a (day, symbol) with both a buy
-    and a sell placed or filled that day. An entry placed today counts too: it
-    is meant to be flat by the close. Returns (count, sorted list of "day SYM")."""
-    days = set(business_days(datetime.date.fromisoformat(today)))
-    sides = {}
-    for rec in (state or {}).get("orders", []):
-        if rec.get("status") not in ("placed", "filled"):
-            continue
-        d = rec_day(rec)
-        if d not in days:
-            continue
-        key = (d, str(rec.get("symbol", "")).upper())
-        sides.setdefault(key, set()).add(str(rec.get("side", "")).lower())
-        if d == today and rec.get("status") == "placed" and rec_is_entry(rec):
-            sides[key].add("pending")
-    hits = sorted("%s %s" % k for k, s in sides.items()
-                  if ("buy" in s and "sell" in s) or (k[0] == today and "pending" in s))
-    return len(hits), hits
-
-
 # ---------------------------------------------------------------- the check
 
-def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None):
+def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
+          instrument_specs=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
-    now          naive UTC (default: the real clock); its New York date is "today"
+    now          naive UTC (default: the real clock); its IST date is "today"
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
+    if {"max_order_usd", "min_order_usd", "max_loss_per_trade_usd",
+            "max_daily_loss_usd"}.intersection(cfg or {}):
+        raise RiskError("config contains USD limits; replace them with INR keys before checking an NSE order")
+    if str(c.get("broker", "fyers")).lower() != "fyers":
+        raise RiskError("this India-market build is configured for FYERS only")
+    if c.get("execution_enabled"):
+        raise RiskError("automated execution is unsupported; keep execution_enabled false")
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
-    now_et = to_eastern(now_utc)
-    today = today or now_et.date().isoformat()
+    now_ist = to_ist(now_utc)
+    today = today or now_ist.date().isoformat()
     acct, top_warn = account(c, portfolio, prices)
     blocked = {str(b).upper() for b in c.get("blocked") or []}
     done_today = placed_today(state, today)
@@ -395,13 +367,10 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         else:
             loss_today += ml
     placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
-    win_reasons, win_warns = window_check(now_et, c)
-    pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
+    win_reasons, win_warns = window_check(now_ist, c)
     seen = set()
     results = []
     batch_entries, batch_loss = 0, 0.0
-    if not c.get("paper", True):
-        top_warn.append("LIVE account (\"paper\": false): these orders use real money")
     top_warn.extend(win_warns)
 
     def fresh(sym):
@@ -415,8 +384,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         age = (now_utc - t).total_seconds()
         return prices[sym] if -60 <= age <= FRESH_MINUTES * 60 else None
 
-    for i, o in enumerate(orders, 1):
-        reasons, warns, info = [], [], []
+    for i, source_order in enumerate(orders, 1):
+        o, schema_errors = normalize_fyers_order(source_order, instrument_specs)
+        reasons, warns, info = list(schema_errors), [], []
         later = []                       # entry-only reasons, turned into warnings for an exit
         sym = str(o.get("symbol", "")).strip().upper()
         side = str(o.get("side", "")).strip().lower()
@@ -441,15 +411,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 v = _f(o.get(k))
                 if v is None or v <= 0:
                     reasons.append("format: %s must be a positive number, got %r" % (k, o.get(k)))
-                elif not isinstance(o.get(k), str):
-                    warns.append("send %s as a string (\"%s\"), the way place_stock_order types it"
-                                 % (k, o.get(k)))
         if typ not in TYPES:
             reasons.append("format: unknown order type %r" % typ)
         if tif not in TIFS:
             reasons.append("format: unknown time_in_force %r" % tif)
         if notional is not None and (typ != "market" or tif != "day"):
-            reasons.append("format: a notional (dollar) order must be a market order with time_in_force day")
+            reasons.append("format: a notional order must be a market order with DAY validity")
         if typ in ("limit", "stop_limit") and o.get("limit_price") is None:
             reasons.append("format: a %s order needs a limit_price" % typ)
         if typ in ("stop", "stop_limit") and o.get("stop_price") is None:
@@ -473,15 +440,11 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                          % (oc or "advanced_instructions"))
 
         # asset
-        if sym and OCC.match(sym.replace(" ", "")):
-            if not c.get("allow_options"):
-                reasons.append("asset: %s is an option contract; options are off "
-                               "(\"allow_options\": false)" % sym)
-            else:
-                warns.append("option order: options can lose 100%% of what you pay")
-        elif sym and ("/" in sym or not TICKER.match(sym)):
-            reasons.append("asset: %s does not look like a US stock or ETF ticker; "
-                           "this pack trades stocks and ETFs only" % sym)
+        if sym:
+            try:
+                india_market.nse_symbol(sym)
+            except ValueError as exc:
+                reasons.append("asset: %s is not an NSE cash-equity symbol" % exc)
 
         # the reference price: what one share costs to get in
         plan_entry = _f(plan.get("entry"))
@@ -531,12 +494,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if sym in blocked:
             later.append("blocked: %s is on your blocked list" % sym)
         if value is not None:
-            if value < float(c.get("min_order_usd") or 0) - CENT:
+            if value < float(c.get("min_order_inr") or 0) - CENT:
                 later.append("size: %s is under your %s minimum order"
-                             % (money(value), money(c["min_order_usd"])))
-            if c.get("max_order_usd") and value > float(c["max_order_usd"]) + CENT:
+                             % (money(value), money(c["min_order_inr"])))
+            if c.get("max_order_inr") and value > float(c["max_order_inr"]) + CENT:
                 later.append("size: %s is over your %s max order"
-                             % (money(value), money(c["max_order_usd"])))
+                             % (money(value), money(c["max_order_inr"])))
 
         # account effects, simulated in order
         cash = acct["cash"]
@@ -567,7 +530,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 reasons.append("short: selling more %s than you hold (%s shares); short selling is off. "
                                "If you bought it, record the fill first (ticket.py fill)" % (sym, _num(held)))
 
-        # day-trade checks: stop, loss, reward:risk, daily loss, trades, window, pdt
+        # Day-trade checks: stop, loss, reward:risk, daily loss, trade count, and IST window.
         max_loss = risk_ps = rr = stop = target = None
         if kind == "entry" and side in ("buy", "sell"):
             long = side == "buy"
@@ -595,7 +558,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     risk_ps = risk_c / 100.0
                     shares = q if q is not None else ((value or 0) / ref)
                     max_loss = round(shares * risk_ps, 2)
-                    cap = _f(c.get("max_loss_per_trade_usd"))
+                    cap = _f(c.get("max_loss_per_trade_inr"))
                     if cap and max_loss > cap + CENT:
                         later.append("loss: %s shares x %s risk a share = %s at the stop, over your %s max loss "
                                      "per trade" % (_num(shares), _p(risk_ps), money(max_loss), money(cap)))
@@ -612,7 +575,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     elif min_rr:
                         later.append("reward:risk: no target to measure it against (min_reward_risk %s)"
                                      % _num(min_rr))
-            daily = _f(c.get("max_daily_loss_usd"))
+            daily = _f(c.get("max_daily_loss_inr"))
             if daily and max_loss is not None:
                 used = loss_today + batch_loss
                 if used + max_loss > daily + CENT:
@@ -624,17 +587,13 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 later.append("trades: %d entries placed today plus %d passed earlier in this batch, your limit "
                              "is %d a day" % (len(entries_today), batch_entries, cap_t))
             later.extend(win_reasons)
-            if c.get("pdt_guard") and pdt_n >= 3:
-                later.append("pdt: %d day trades in the last 5 business days (%s); a 4th trips the "
-                             "pattern-day-trader rule your broker applies (\"pdt_guard\": true)"
-                             % (pdt_n, ", ".join(pdt_list)))
             if stop and ref and risk_ps:
                 info.append("entry %s (%s), stop %s, target %s: risk %s a share"
                             % (_p(ref), REF_WORDS.get(ref_from, ref_from), _p(stop),
                                _p(target) if target else "none", _p(risk_ps)))
                 info.append("max loss %s%s, reward:risk %s%s"
-                            % (money(max_loss), (" (limit %s)" % money(c["max_loss_per_trade_usd"]))
-                               if _f(c.get("max_loss_per_trade_usd")) else "",
+                            % (money(max_loss), (" (limit %s)" % money(c["max_loss_per_trade_inr"]))
+                               if _f(c.get("max_loss_per_trade_inr")) else "",
                                ("%.2f" % rr) if rr is not None else "n/a",
                                (" (min %s)" % _num(c["min_reward_risk"])) if _f(c.get("min_reward_risk")) else ""))
             if daily or cap_t:
@@ -684,24 +643,24 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         results.append({
             "index": i, "symbol": sym, "side": side, "kind": kind,
             "amount": money(_f(notional) or 0) if notional is not None else ("%s shares" % qty),
-            "value_usd": round(value, 2) if value is not None else None,
+            "value_inr": round(value, 2) if value is not None else None,
             "entry_ref": round(ref, 2) if ref else None, "entry_ref_from": ref_from,
             "stop": stop, "target": target, "risk_per_share": risk_ps, "max_loss": max_loss,
-            "reward_risk": rr, "fingerprint": fingerprint(o), "verdict": verdict,
+            "reward_risk": rr, "fingerprint": fingerprint(source_order), "verdict": verdict,
             "reasons": reasons, "warnings": warns, "info": info,
         })
 
     return {
         "date": today,
-        "now_new_york": now_et.strftime("%Y-%m-%d %H:%M"),
-        "paper": bool(c.get("paper", True)),
+        "now_ist": now_ist.strftime("%Y-%m-%d %H:%M"),
+        "execution_enabled": False,
         "results": results,
         "pass": sum(1 for r in results if r["verdict"] == "PASS"),
         "block": sum(1 for r in results if r["verdict"] == "BLOCK"),
         "warnings": top_warn,
         "cash_after": round(acct["cash"], 2),
         "today": {"orders_placed": count_today, "entries_placed": len(entries_today),
-                  "loss_at_risk": round(loss_today, 2), "day_trades_5d": pdt_n if c.get("pdt_guard") else None},
+                  "loss_at_risk": round(loss_today, 2)},
     }
 
 
@@ -731,13 +690,13 @@ def report(res):
         for x in r["warnings"]:
             lines.append("        ~ " + x)
     lines.append("")
-    lines.append("%d passed, %d blocked at %s New York. Cash after the passed orders: %s (%s account)."
-                 % (res["pass"], res["block"], res["now_new_york"], money(res["cash_after"]),
-                    "paper" if res["paper"] else "LIVE"))
+    lines.append("%d passed, %d blocked at %s IST. Cash after the passed orders: %s."
+                 % (res["pass"], res["block"], res["now_ist"], money(res["cash_after"]),
+                    ))
     if res["block"]:
         lines.append("Blocked orders do not go to the broker. Fix the order or your rules, then check again.")
     else:
-        lines.append("Every order passed. trader-broker still asks you yes or no for each one.")
+        lines.append("Local checks passed. The preview-only broker tool does not submit orders.")
     lines.append("Education and tooling, not financial advice.")
     return "\n".join(lines)
 
@@ -773,8 +732,10 @@ def main(argv=None):
                     help="your account; if missing, a fresh account funded with the budget")
     ap.add_argument("--prices", default="trader/prices.json")
     ap.add_argument("--state", default="trader/state/broker.json", help="what trader-broker placed today")
-    ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
-    ap.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
+    ap.add_argument("--symbol-master", default="trader/state/fyers_nse_cm.csv",
+                    help="fresh FYERS NSE cash symbol-master cache")
+    ap.add_argument("--now", help="pretend it is this IST time, e.g. \"2026-12-04 10:15\"")
+    ap.add_argument("--today", help="YYYY-MM-DD (default: today in IST)")
     ap.add_argument("--out", default="trader/state/risk.json", help="where the verdicts are recorded")
     ap.add_argument("--no-write", action="store_true", help="do not record the verdicts")
     ap.add_argument("--json", action="store_true")
@@ -792,7 +753,22 @@ def main(argv=None):
         pdoc = read_json(a.prices, "prices", required=False) or {}
         prices, times = load_prices(pdoc)
         state = read_json(a.state, "broker state", required=False)
-        res = check(orders, cfg, portfolio, prices, state, a.today, now, times)
+        instrument_specs, master_errors = {}, []
+        for order in orders:
+            if not isinstance(order, dict):
+                continue
+            try:
+                symbol = india_market.nse_symbol(order.get("symbol"))
+            except ValueError:
+                continue
+            if symbol not in instrument_specs:
+                try:
+                    instrument_specs[symbol] = fyers_symbol_master.load(symbol, a.symbol_master)
+                except fyers_symbol_master.SymbolMasterError as exc:
+                    master_errors.append("%s FYERS symbol master: %s" % (symbol, exc))
+        res = check(orders, cfg, portfolio, prices, state, a.today, now, times,
+                    instrument_specs=instrument_specs)
+        res["warnings"].extend(master_errors)
         if pdoc.get("as_of"):
             res["prices_as_of"] = pdoc["as_of"]
         if not a.no_write:

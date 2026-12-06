@@ -1,0 +1,8 @@
+{
+  "rules": [
+    {
+      "id": "nse-opening-bell",
+      "type": "opening_bell"
+    }
+  ]
+}

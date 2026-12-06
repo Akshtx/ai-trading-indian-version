@@ -1,6 +1,6 @@
 {
   "name": "day-trader-skill",
-  "description": "11 Claude skills for day trading: scan thousands of charts, track breaking news, time every entry and exit, and replay every outcome before you risk a dollar.",
+  "description": "Eleven Claude skills for NSE cash-equity research and trade planning using Indian symbols, IST, and INR. Broker integration is preview-only; no orders are submitted.",
   "version": "2.0.0",
   "author": {
     "name": "Jake Schincariol",
@@ -12,11 +12,11 @@
   "keywords": [
     "claude-code",
     "claude-skills",
-    "day-trading",
-    "stock-market",
-    "backtesting",
+    "nse",
+    "india",
+    "cash-equities",
     "opening-range-breakout",
-    "paper-trading"
+    "risk-management"
   ],
   "skills": "./"
 }
